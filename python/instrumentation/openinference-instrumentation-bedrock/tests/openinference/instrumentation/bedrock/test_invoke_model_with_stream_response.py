@@ -1,11 +1,15 @@
+import base64
 import json
+import struct
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, Iterator, List
 
 import aioboto3
 import boto3
 import pytest
 from aioresponses import aioresponses
+from botocore.awsrequest import AWSResponse
 from anthropic.types import (
     Base64ImageSourceParam,
     ImageBlockParam,
@@ -363,6 +367,174 @@ def test_unhandled_model_request_body_is_serialized(
     assert attributes.pop(INPUT_MIME_TYPE) == JSON.value
     assert attributes.pop(LLM_INVOCATION_PARAMETERS) == json.dumps(request_body)
     assert attributes.pop(OPENINFERENCE_SPAN_KIND) == OpenInferenceSpanKindValues.LLM.value
+    assert not attributes
+
+
+def _event_stream_frame(payload: Dict[str, Any]) -> bytes:
+    """One AWS event stream message carrying an InvokeModelWithResponseStream chunk."""
+
+    def header(name: str, value: str) -> bytes:
+        n, v = name.encode(), value.encode()
+        return struct.pack("B", len(n)) + n + b"\x07" + struct.pack(">H", len(v)) + v
+
+    headers = (
+        header(":event-type", "chunk")
+        + header(":content-type", "application/json")
+        + header(":message-type", "event")
+    )
+    body = json.dumps({"bytes": base64.b64encode(json.dumps(payload).encode()).decode()}).encode()
+    prelude = struct.pack(">II", 12 + len(headers) + len(body) + 4, len(headers))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    message = prelude + headers + body
+    return message + struct.pack(">I", zlib.crc32(message))
+
+
+class _RawEventStream:
+    def __init__(self, frames: List[bytes]) -> None:
+        self._frames = frames
+
+    def stream(self, *args: Any, **kwargs: Any) -> Iterator[bytes]:
+        yield from self._frames
+
+    def read(self, *args: Any, **kwargs: Any) -> bytes:
+        return b"".join(self._frames)
+
+    def close(self) -> None:
+        pass
+
+    release_conn = close
+
+
+def test_content_blocks_after_a_thinking_block_are_recorded(
+    in_memory_span_exporter: InMemorySpanExporter,
+) -> None:
+    # With extended thinking, Claude streams a thinking block first, so the text and tool_use
+    # blocks that follow it arrive at stream indexes 1 and 2.
+    events: List[Dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": [],
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "The user wants the weather."},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "c2lnbmF0dXJl"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "Let me check "},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "the weather."},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": '{"city": '},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": '"Paris"}'},
+        },
+        {"type": "content_block_stop", "index": 2},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 30},
+        },
+        {"type": "message_stop"},
+    ]
+
+    def before_send(request: Any, **_: Any) -> AWSResponse:
+        frames = [_event_stream_frame(event) for event in events]
+        headers = {"content-type": "application/vnd.amazon.eventstream"}
+        return AWSResponse(request.url, 200, headers, _RawEventStream(frames))
+
+    client = boto3.client("bedrock-runtime", **_CLIENT_KWARGS)
+    client.meta.events.register("before-send.*", before_send)
+    response = client.invoke_model_with_response_stream(
+        modelId="anthropic.claude-sonnet-4-20250514-v1:0",
+        body=json.dumps(
+            {
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 2048,
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+            }
+        ),
+    )
+    for _ in response["body"]:
+        pass
+
+    (span,) = in_memory_span_exporter.get_finished_spans()
+    assert span.status.is_ok
+    attributes = dict(span.attributes or {})
+    output_prefix = f"{LLM_OUTPUT_MESSAGES}.0"
+    assert attributes.pop(f"{output_prefix}.{MESSAGE_ROLE}") == "assistant"
+    assert (
+        attributes.pop(f"{output_prefix}.{MESSAGE_CONTENTS}.0.{MESSAGE_CONTENT_TEXT}")
+        == "Let me check the weather."
+    )
+    tool_call_prefix = f"{output_prefix}.{MESSAGE_TOOL_CALLS}.0"
+    assert attributes.pop(f"{tool_call_prefix}.{TOOL_CALL_ID}") == "toolu_1"
+    assert attributes.pop(f"{tool_call_prefix}.{TOOL_CALL_FUNCTION_NAME}") == "get_weather"
+    assert json.loads(
+        str(attributes.pop(f"{tool_call_prefix}.{TOOL_CALL_FUNCTION_ARGUMENTS_JSON}"))
+    ) == {"city": "Paris"}
+    assert attributes.pop(OUTPUT_MIME_TYPE) == JSON.value
+    output = json.loads(str(attributes.pop(OUTPUT_VALUE)))
+    assert [block["type"] for block in output["content"]] == ["text", "tool_use"]
+    assert output["content"][0]["text"] == "Let me check the weather."
+    assert json.loads(output["content"][1]["input"]) == {"city": "Paris"}
+    assert attributes.pop(LLM_FINISH_REASON) == "tool_use"
+    assert attributes.pop(LLM_TOKEN_COUNT_PROMPT) == 12
+    assert attributes.pop(LLM_TOKEN_COUNT_COMPLETION) == 30
+    assert attributes.pop(LLM_MODEL_NAME) == "claude-sonnet-4-20250514"
+    assert attributes.pop(f"{LLM_INPUT_MESSAGES}.0.{MESSAGE_ROLE}") == "user"
+    assert (
+        attributes.pop(f"{LLM_INPUT_MESSAGES}.0.{MESSAGE_CONTENTS}.0.{MESSAGE_CONTENT_TEXT}")
+        == "What is the weather in Paris?"
+    )
+    assert attributes.pop(OPENINFERENCE_SPAN_KIND) == OpenInferenceSpanKindValues.LLM.value
+    assert attributes.pop(SpanAttributes.LLM_PROVIDER) == "aws"
+    assert attributes.pop(SpanAttributes.LLM_SYSTEM) == "anthropic"
+    assert attributes.pop(INPUT_MIME_TYPE) == JSON.value
+    assert "What is the weather in Paris?" in str(attributes.pop(INPUT_VALUE))
+    assert "budget_tokens" in str(attributes.pop(LLM_INVOCATION_PARAMETERS))
     assert not attributes
 
 

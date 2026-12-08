@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     Iterable,
     Iterator,
     Mapping,
@@ -78,6 +79,10 @@ class _AnthropicMessagesCallback:
     ) -> None:
         self._span = span
         self._snapshot: Optional[Message] = None
+        # Position in the snapshot's content of each content block, by the block's index in
+        # the stream. A block the snapshot cannot hold, e.g. thinking, is left out, so the
+        # blocks after it sit at a position other than their stream index.
+        self._content_positions: Dict[int, int] = {}
         self._request_attributes = dict(_attributes_from_request(request))
 
     def __call__(self, obj: _AnyT) -> _AnyT:
@@ -96,6 +101,7 @@ class _AnthropicMessagesCallback:
                     self._snapshot = accumulate_event(
                         event=parse_event(payload),
                         current_snapshot=self._snapshot,
+                        content_positions=self._content_positions,
                     )
                 except BaseException as e:
                     logger.warning(str(e))
@@ -406,6 +412,7 @@ def accumulate_event(
     *,
     event: RawMessageStreamEvent,
     current_snapshot: Optional[Message] = None,
+    content_positions: Optional[Dict[int, int]] = None,
 ) -> Message:
     """
     Based on
@@ -416,10 +423,18 @@ def accumulate_event(
             return event.message
         raise RuntimeError(f'Unexpected event order, got {event.type} before "message_start"')
     if isinstance(event, RawContentBlockStartEvent):
-        # TODO: check index
+        if content_positions is not None:
+            content_positions[event.index] = len(current_snapshot.content)
         current_snapshot.content.append(event.content_block)
     elif isinstance(event, RawContentBlockDeltaEvent):
-        content = current_snapshot.content[event.index]
+        if content_positions is None:
+            position: Optional[int] = event.index
+        else:
+            # A delta of a block that was left out of the snapshot has nowhere to go.
+            position = content_positions.get(event.index)
+        if position is None or not 0 <= position < len(current_snapshot.content):
+            return current_snapshot
+        content = current_snapshot.content[position]
         if isinstance(content, TextBlock) and isinstance(event.delta, TextDelta):
             content.text += event.delta.text
         elif isinstance(content, ToolUseBlock) and isinstance(event.delta, InputJSONDelta):
