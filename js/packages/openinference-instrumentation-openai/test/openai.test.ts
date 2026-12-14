@@ -335,6 +335,111 @@ describe("OpenAIInstrumentation", () => {
       }
     `);
   });
+  it("ends the span of a streamed completions request with the streamed output", async () => {
+    vi.spyOn(openai, "post").mockImplementation(
+      mockAPIPromise(openai, async () => {
+        const iterator = () =>
+          (async function* () {
+            yield {
+              id: "cmpl-1",
+              object: "text_completion",
+              created: 0,
+              model: "gpt-3.5-turbo-instruct-0914",
+              choices: [{ index: 0, text: "This is ", finish_reason: null, logprobs: null }],
+            };
+            yield {
+              id: "cmpl-1",
+              object: "text_completion",
+              created: 0,
+              model: "gpt-3.5-turbo-instruct-0914",
+              choices: [{ index: 0, text: "a test.", finish_reason: "stop", logprobs: null }],
+            };
+            yield {
+              id: "cmpl-1",
+              object: "text_completion",
+              created: 0,
+              model: "gpt-3.5-turbo-instruct-0914",
+              choices: [],
+              usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
+            };
+          })();
+        return new Stream(iterator, new AbortController());
+      }),
+    );
+    const stream = await openai.completions.create({
+      prompt: "Say this is a test",
+      model: "gpt-3.5-turbo-instruct",
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+    let response = "";
+    for await (const chunk of stream) {
+      response += chunk.choices[0]?.text ?? "";
+    }
+    expect(response).toBe("This is a test.");
+    // The span ends once the other branch of the tee has been read
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const spans = memoryExporter.getFinishedSpans();
+    expect(spans.length).toBe(1);
+    const span = spans[0];
+    expect(span.name).toBe("OpenAI Completions");
+    expect(span.status.code).toBe(SpanStatusCode.OK);
+    expect(span.attributes).toMatchInlineSnapshot(`
+      {
+        "input.mime_type": "text/plain",
+        "input.value": "Say this is a test",
+        "llm.finish_reason": "stop",
+        "llm.invocation_parameters": "{"model":"gpt-3.5-turbo-instruct","stream":true,"stream_options":{"include_usage":true}}",
+        "llm.model_name": "gpt-3.5-turbo-instruct-0914",
+        "llm.provider": "openai",
+        "llm.request.model_name": "gpt-3.5-turbo-instruct",
+        "llm.response.model_name": "gpt-3.5-turbo-instruct-0914",
+        "llm.system": "openai",
+        "llm.token_count.completion": 4,
+        "llm.token_count.prompt": 5,
+        "llm.token_count.total": 9,
+        "openinference.span.kind": "LLM",
+        "output.mime_type": "text/plain",
+        "output.value": "This is a test.",
+        "server.address": "api.openai.com",
+        "server.port": 443,
+      }
+    `);
+  });
+  it("ends the span of a streamed completions request that fails midway", async () => {
+    vi.spyOn(openai, "post").mockImplementation(
+      mockAPIPromise(openai, async () => {
+        const iterator = () =>
+          (async function* () {
+            yield {
+              id: "cmpl-1",
+              object: "text_completion",
+              created: 0,
+              model: "gpt-3.5-turbo-instruct",
+              choices: [{ index: 0, text: "This is ", finish_reason: null, logprobs: null }],
+            };
+            throw new Error("connection reset");
+          })();
+        return new Stream(iterator, new AbortController());
+      }),
+    );
+    const stream = await openai.completions.create({
+      prompt: "Say this is a test",
+      model: "gpt-3.5-turbo-instruct",
+      stream: true,
+    });
+    await expect(async () => {
+      for await (const _chunk of stream) {
+        // read until the stream fails
+      }
+    }).rejects.toThrow("connection reset");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const spans = memoryExporter.getFinishedSpans();
+    expect(spans.length).toBe(1);
+    const span = spans[0];
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.attributes["output.value"]).toBe("This is ");
+  });
   it("creates a span for embedding create", async () => {
     const response: CreateEmbeddingResponse = {
       object: "list",

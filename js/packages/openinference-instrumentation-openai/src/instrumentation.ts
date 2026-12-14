@@ -546,6 +546,11 @@ export class OpenAIInstrumentation extends InstrumentationBase<typeof openai> {
               });
               span.setStatus({ code: SpanStatusCode.OK });
               span.end();
+            } else {
+              // This is a streaming response: read the other branch of a tee to record it
+              const [leftStream, rightStream] = result.tee();
+              void consumeCompletionStreamChunks(rightStream, span);
+              result = leftStream;
             }
             return result;
           };
@@ -1588,6 +1593,68 @@ async function consumeChatCompletionStreamChunks(stream: Stream<ChatCompletionCh
   // Add the tool and function call attributes
   for (const [key, value] of Object.entries(toolAndFunctionCallAttributes)) {
     attributes[`${messageIndexPrefix}${key}`] = value;
+  }
+  span.setAttributes(attributes);
+  if (streamFailed) {
+    endSpanWithError(span, streamError);
+    return;
+  }
+  // An aborted request ends the stream without an error, but did not run to completion
+  if (!stream.controller.signal.aborted) {
+    span.setStatus({ code: SpanStatusCode.OK });
+  }
+  span.end();
+}
+
+/**
+ * Consumes the chunks of a streamed (legacy) completions request and adds them to the span.
+ * Like {@link consumeChatCompletionStreamChunks}, the span ends with status OK when the stream
+ * is read to the end, with status ERROR when reading it fails, and with the status unset when
+ * the request is aborted, and in every case keeps the text streamed so far.
+ */
+async function consumeCompletionStreamChunks(stream: Stream<Completion>, span: Span) {
+  // Right now support just the first choice, as for non-streamed completions
+  let streamResponse = "";
+  let finishReason: string | undefined;
+  let responseModel: string | undefined;
+  let streamFailed = false;
+  let streamError: unknown;
+  try {
+    for await (const chunk of stream) {
+      if (chunk.model) {
+        responseModel = chunk.model;
+      }
+      // With `stream_options.include_usage`, the final chunk carries the usage and no choices
+      if (chunk.usage) {
+        span.setAttributes(getUsageAttributes(chunk));
+      }
+      const choice = chunk.choices.find((c) => c.index === 0);
+      if (!choice) {
+        continue;
+      }
+      if (choice.text) {
+        streamResponse += choice.text;
+      }
+      if (choice.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
+    }
+  } catch (error) {
+    // The caller reads the other branch of the tee and gets the same error
+    streamFailed = true;
+    streamError = error;
+  }
+  const attributes: Attributes = {
+    [SemanticConventions.OUTPUT_VALUE]: streamResponse,
+    [SemanticConventions.OUTPUT_MIME_TYPE]: MimeType.TEXT,
+  };
+  if (finishReason) {
+    attributes[SemanticConventions.LLM_FINISH_REASON] = finishReason;
+  }
+  if (responseModel) {
+    // Override the model from the value sent by the server
+    attributes[SemanticConventions.LLM_MODEL_NAME] = responseModel;
+    attributes[SemanticConventions.LLM_RESPONSE_MODEL_NAME] = responseModel;
   }
   span.setAttributes(attributes);
   if (streamFailed) {
