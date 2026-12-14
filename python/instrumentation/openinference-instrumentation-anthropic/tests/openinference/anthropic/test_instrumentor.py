@@ -3477,6 +3477,83 @@ def test_interrupt_iterating_streaming_create_is_recorded(
     stream.close()
 
 
+async def test_cancellation_leaving_async_messages_stream_context_is_recorded(
+    in_memory_span_exporter: InMemorySpanExporter,
+    setup_anthropic_instrumentation: Any,
+) -> None:
+    """
+    messages.stream() records a task cancelled while awaiting the next event the same way as
+    messages.create(stream=True): CancelledError is a BaseException, which iteration does not
+    catch, so it is seen when the context is left.
+    """
+    first_event_read = asyncio.Event()
+
+    def handler(request: Any) -> Any:
+        async def content() -> Any:
+            yield _event_stream_body().split(b"\n\n", 1)[0] + b"\n\n"
+            await asyncio.Event().wait()  # the next event never arrives
+
+        return httpx2.Response(
+            status_code=200, headers={"content-type": "text/event-stream"}, content=content()
+        )
+
+    client = _mock_async_anthropic_client(handler)
+
+    async def consume() -> None:
+        async with client.messages.stream(**_REQUEST_KWARGS) as stream:
+            async for _ in stream:
+                first_event_read.set()
+
+    task = asyncio.create_task(consume())
+    await first_event_read.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    _assert_error_span(in_memory_span_exporter, asyncio.CancelledError)
+
+
+def test_interrupt_iterating_messages_stream_is_recorded(
+    in_memory_span_exporter: InMemorySpanExporter,
+    setup_anthropic_instrumentation: Any,
+) -> None:
+    class InterruptedStream(httpx2.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield _event_stream_body().split(b"\n\n", 1)[0] + b"\n\n"
+            raise KeyboardInterrupt
+
+    def handler(request: Any) -> Any:
+        return httpx2.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            stream=InterruptedStream(),
+        )
+
+    client = _mock_anthropic_client(handler)
+
+    with pytest.raises(KeyboardInterrupt):
+        with client.messages.stream(**_REQUEST_KWARGS) as stream:
+            for _ in stream:
+                pass
+
+    _assert_error_span(in_memory_span_exporter, KeyboardInterrupt)
+
+
+def test_messages_stream_left_early_is_not_an_error(
+    in_memory_span_exporter: InMemorySpanExporter,
+    setup_anthropic_instrumentation: Any,
+) -> None:
+    client = _mock_anthropic_client(_event_stream_handler)
+
+    with client.messages.stream(**_REQUEST_KWARGS) as stream:
+        for _ in stream:
+            break
+
+    span = _get_span(in_memory_span_exporter)
+    assert span.status.status_code == trace_api.StatusCode.UNSET
+    assert not [event for event in span.events if event.name == "exception"]
+
+
 def test_streaming_create_read_again_after_leaving_the_loop_is_recorded(
     in_memory_span_exporter: InMemorySpanExporter,
     setup_anthropic_instrumentation: Any,

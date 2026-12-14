@@ -706,7 +706,7 @@ class _MessageStreamManager(ObjectProxy):  # type: ignore[misc,name-defined,type
         exc_tb: Any,
     ) -> None:
         if self._self_interceptor is not None:
-            self._self_interceptor._finish_tracing()
+            self._self_interceptor._finish_tracing_on_exit(exc_val)
         if self._self_message_stream is not None:
             self._self_message_stream.close()
 
@@ -756,7 +756,7 @@ class _BetaMessageStreamManager(ObjectProxy):  # type: ignore[misc,name-defined,
         exc_tb: Any,
     ) -> None:
         if self._self_interceptor is not None:
-            self._self_interceptor._finish_tracing()
+            self._self_interceptor._finish_tracing_on_exit(exc_val)
         if self._self_message_stream is not None:
             self._self_message_stream.close()
 
@@ -809,7 +809,7 @@ class _AsyncMessageStreamManager(ObjectProxy):  # type: ignore[misc,name-defined
         exc_tb: Any,
     ) -> None:
         if self._self_interceptor is not None:
-            self._self_interceptor._finish_tracing()
+            self._self_interceptor._finish_tracing_on_exit(exc_val)
         if self._self_message_stream is not None:
             await self._self_message_stream.close()
 
@@ -859,7 +859,7 @@ class _BetaAsyncMessageStreamManager(ObjectProxy):  # type: ignore[misc,name-def
         exc_tb: Any,
     ) -> None:
         if self._self_interceptor is not None:
-            self._self_interceptor._finish_tracing()
+            self._self_interceptor._finish_tracing_on_exit(exc_val)
         if self._self_message_stream is not None:
             await self._self_message_stream.close()
 

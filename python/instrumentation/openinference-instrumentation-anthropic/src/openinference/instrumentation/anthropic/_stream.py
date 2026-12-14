@@ -118,6 +118,26 @@ class _RawStreamInterceptor(ObjectProxy):  # type: ignore[misc,name-defined,type
             raise
         self._finish_tracing(status=trace_api.Status(status_code=trace_api.StatusCode.OK))
 
+    def _finish_tracing_on_exit(self, exception: Optional[BaseException]) -> None:
+        """
+        Finishes the span when the stream manager's context is left, recording the exception
+        that ended the context, e.g. a CancelledError or a KeyboardInterrupt while waiting for
+        the next event, which iteration does not catch. Leaving the context early without one
+        leaves the status unset.
+        """
+        # GeneratorExit: a generator holding the context was closed, which leaves the stream
+        # early rather than failing the request
+        if exception is None or isinstance(exception, GeneratorExit):
+            self._finish_tracing()
+            return
+        self._self_with_span.record_exception(exception)
+        self._finish_tracing(
+            status=trace_api.Status(
+                status_code=trace_api.StatusCode.ERROR,
+                description=f"{type(exception).__name__}: {exception}",
+            )
+        )
+
     def _finish_tracing(self, status: Optional[trace_api.Status] = None) -> None:
         snapshot = None
         if self._self_message_stream is not None:
